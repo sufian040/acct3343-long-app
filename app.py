@@ -17,7 +17,7 @@ BUY (long candidates), a different analysis (assignment rule 2), following Gray 
 Carlisle's Quantitative Value process:
   0. Not a SELL candidate (a consistency guard)
   1. Cheap (Chapters 7 and 8): composite rank of the valuation yields you choose
-  2. Durable (Chapters 2, 5 and 6): F-score floor and a quality score
+  2. Durable (Chapters 2, 5 and 6): a complete F-score and a quality score, each above its floor
   3. Smart money (Chapter 9): buybacks, open-market insider buying, activist filings
   Ranked by quality inside the cheapest group, or by Greenblatt's Magic Formula (Ch 11).
 
@@ -25,8 +25,8 @@ Chapter 10: every rule is also backtested point in time (six-month reporting lag
 formation, equal weights), the same way as the instructor's backtesting notebook.
 
 Every formula follows the instructor's chapter notebooks
-(github.com/x2003xuy/acct3343-public). Missing inputs stay missing: a company can never
-pass or fail a test it has no data for.
+(github.com/x2003xuy/acct3343-public). Missing inputs stay missing: a missing input never
+raises a SELL flag, and a company can't pass a BUY step without the data that step needs.
 
 Data: universe.csv (one row per company), built with yfinance in build_universe.py. The
 latest fiscal year has no suffix; earlier years end in _prev, _prev2 and _prev3.
@@ -35,8 +35,10 @@ from pathlib import Path
 from statistics import NormalDist
 from string import Template
 import hashlib
+import html
 import json
 import math
+import textwrap
 
 import numpy as np
 import pandas as pd
@@ -696,6 +698,7 @@ def add_chapter9_signals(d):
       (230,350 - 238,615) / 238,615 = -3.5%); a fall suggests net buybacks.
     Insider trades: non-routine (open-market) purchases minus sales over the last 6 months.
     Activism: Schedule 13D filings (5%+ holders who may seek change) in the last 12 months.
+      Not collected in this data (SEC EDGAR requires a personal email), so it stays missing.
     Short selling: shares short / shares outstanding, and days to cover (Yahoo's short ratio).
     """
     basis = "shares_todays_basis" if "shares_todays_basis" in d.columns else "ordinary_shares_number"
@@ -934,11 +937,14 @@ def run_screen(m, s, backtest=False):
     pool["signal_insider"] = pool["Insider_Net_Buyer"]
     pool["signal_activist"] = indicator(pool["Activist_13D"].ge(1), pool["Activist_13D"].notna())
     pool["smart_signals"] = pool[list(SIGNALS)].sum(axis=1, min_count=1)
+    # A signal with no data is not a confirmed signal, so "at least N signals" counts only the
+    # signals we can see; smart_signals itself stays missing when nothing is known.
+    pool["confirmed_signals"] = pool[list(SIGNALS)].eq(1).sum(axis=1)
     if backtest and s["min_signals"] > 0:
         skipped.append("Smart-money minimum (insider and activist data exist only for today)")
         smart = pd.Series(True, index=pool.index)
     else:
-        smart = pool["smart_signals"].fillna(0).ge(s["min_signals"])
+        smart = pool["confirmed_signals"].ge(s["min_signals"])
 
     # ---- BUY ranking -------------------------------------------------------------------
     if s["buy_rank"] == BUY_RANKINGS[1]:       # Greenblatt: pure Magic Formula, no other gates
@@ -954,7 +960,7 @@ def run_screen(m, s, backtest=False):
                                   ascending=[False, True, True])
     buy = buy.head(s["buy_n"])
     for column in ["value_rank", "value_pct", "quality_score", "Max_Margin", "CFOA_pct",
-                   "smart_signals", *SIGNALS]:
+                   "smart_signals", "confirmed_signals", *SIGNALS]:
         u[column] = pool[column].reindex(u.index)
     u["BUY"] = u.index.isin(buy.index)
     buy = u.loc[buy.index]
@@ -964,7 +970,7 @@ def run_screen(m, s, backtest=False):
                  (f"At least {s['flags_needed']} red flags (SELL)", int(u["SELL"].sum()))],
         "buy": [("Not a SELL candidate" if s["buy_guard"] else "In scope", len(pool)),
                 (f"Cheapest {s['cheap_pct']}%", int(cheap.sum())),
-                ("Durable (F-score and quality)", int((cheap & durable).sum())),
+                ("Durable (complete F-score, quality score)", int((cheap & durable).sum())),
                 ("Smart-money minimum", int((cheap & durable & smart).sum())),
                 ("BUY list", len(buy))],
     }
@@ -1029,8 +1035,8 @@ def summarize_returns(monthly, market=None, risk_free=None):
     r = monthly.dropna()
     if r.empty:
         return {}
-    rf = (risk_free.reindex(r.index).fillna(0) if risk_free is not None
-          else pd.Series(0.0, index=r.index))
+    rf = (risk_free.reindex(r.index).ffill().bfill() if risk_free is not None
+          else pd.Series(0.0, index=r.index))     # no risk-free series given: plain returns
     wealth = (1 + r).cumprod()
     years = len(r) / 12
     excess = r - rf
@@ -1072,7 +1078,7 @@ def portfolio_stats(returns, weights):
     common = returns.dropna()
     if common.empty:
         return {}, pd.Series(dtype=float)
-    series = common @ pd.Series(weights).reindex(common.columns).fillna(0)
+    series = common[list(weights)] @ pd.Series(weights)
     wealth = (1 + series).cumprod()
     stats = {"Annualized return": wealth.iloc[-1] ** (12 / len(series)) - 1,
              "Annualized volatility": series.std(ddof=1) * np.sqrt(12),
@@ -1081,6 +1087,9 @@ def portfolio_stats(returns, weights):
     return stats, wealth
 
 
+# ============================================================================
+# 7b. BACKTEST RUNNER (Chapter 10): benchmarks, chaining the years, the horse race
+# ============================================================================
 def rule_id(settings):
     """A short fingerprint of the settings, so a rule can be quoted and reproduced (Class 9)."""
     text = json.dumps(settings, sort_keys=True, default=str)
@@ -1096,9 +1105,11 @@ def benchmark_path(symbol, year, columns):
 
 
 def risk_free_monthly(columns):
-    """T-bill yield (% a year, ^IRX) turned into a monthly rate for each month-end."""
+    """T-bill yield (% a year, ^IRX) turned into a monthly rate for each month-end. A month
+    without a quote uses the nearest known rate (there are none missing in the current data)."""
     irx = BENCH["series"]["^IRX"]["monthly"]
-    return pd.Series([(irx.get(c[1:].replace("_", "-")) or 0) / 1200 for c in columns], index=columns)
+    rates = pd.Series([irx.get(c[1:].replace("_", "-")) for c in columns], index=columns, dtype=float)
+    return rates.ffill().bfill() / 1200
 
 
 def chain(paths):
@@ -1109,7 +1120,9 @@ def chain(paths):
         wealth.append(path * level)
         level = float(path.dropna().iloc[-1]) * level if path.notna().any() else level
     wealth = pd.concat(wealth) if wealth else pd.Series(dtype=float)
-    returns = wealth / wealth.shift(1).fillna(1.0) - 1
+    returns = wealth.pct_change(fill_method=None)
+    if len(wealth):
+        returns.iloc[0] = wealth.iloc[0] - 1          # the first month starts from $1
     return wealth, returns
 
 
@@ -1209,15 +1222,22 @@ def fmt_money(x):
     return f"{sign}${x / 1e9:,.2f}B" if x >= 1e9 else f"{sign}${x / 1e6:,.0f}M"
 
 
-def finish(fig, title, height=380, legend=True):
-    """Shared chart styling: a pinned title, legend under it, ledger fonts and grid."""
+def finish(fig, title, height=380, legend=True, wrap=40):
+    """Shared chart styling: a pinned title, legend under it, ledger fonts and grid. Plotly titles
+    don't wrap by themselves, so a long title is broken into lines of at most `wrap` characters
+    (otherwise it is cut off on laptop and phone screens) and the chart grows to make room."""
     c = COLORS
+    lines = textwrap.wrap(title, wrap) or [title]
+    extra = 20 * (len(lines) - 1)
     fig.update_layout(
-        title=dict(text=title, font=dict(size=15, family="Playfair Display, Georgia, serif", color=c["text"]),
+        title=dict(text="<br>".join(lines), font=dict(size=15, family="Playfair Display, Georgia, serif",
+                                                      color=c["text"]),
                    y=1, yref="container", yanchor="top", pad=dict(t=14)),
-        height=height, font=dict(family="Source Sans 3, system-ui, sans-serif", color=c["text"]),
+        # The quotes matter: an unquoted font name containing "3" is invalid CSS, so the browser
+        # would drop it and draw every label in a wider fallback font than Plotly measured.
+        height=height + extra, font=dict(family="'Source Sans 3', system-ui, sans-serif", color=c["text"]),
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        margin=dict(l=18, r=18, t=86 if legend else 56, b=10), showlegend=legend,
+        margin=dict(l=18, r=18, t=(86 if legend else 56) + extra, b=10), showlegend=legend,
         legend=dict(orientation="h", yanchor="bottom", y=1.0, x=0, title=None),
         hoverlabel=dict(font_size=12))
     fig.update_xaxes(gridcolor=c["grid"], zerolinecolor=c["grid"])
@@ -1225,15 +1245,17 @@ def finish(fig, title, height=380, legend=True):
     return fig
 
 
-def funnel_chart(stages, title, color):
+def funnel_chart(stages, title, color, wrap=40):
     labels, counts = zip(*stages)
     fig = go.Figure(go.Bar(x=counts, y=labels, orientation="h", marker_color=color,
                            marker_cornerradius=4, text=[f"{c:,}" for c in counts],
                            textposition="outside", cliponaxis=False,
                            hovertemplate="%{y}: %{x:,}<extra></extra>"))
-    fig.update_yaxes(autorange="reversed")
+    fig.update_yaxes(autorange="reversed", automargin=True, ticklabelstandoff=4)
     fig.update_xaxes(showticklabels=False, showgrid=False, range=[0, max(max(counts), 1) * 1.3])
-    return finish(fig, title, height=250, legend=False)
+    fig = finish(fig, title, height=250, legend=False, wrap=wrap)
+    fig.update_layout(margin_l=16 + 7 * max(len(label) for label in labels))    # room for the longest label
+    return fig
 
 
 def wealth_chart(wealth, lines, title, height=420):
@@ -1291,11 +1313,18 @@ def chips(items):
 # ============================================================================
 # 9. MY WRITTEN ANALYSIS (I write this text myself; the app supplies live evidence)
 # ============================================================================
-CONCLUSIONS = {
-    "BUY": [],          # filled in after I write my investment case (Phase 8 of my plan)
-    "SELL": [],
-    "fund": None,
-}
+# My conclusion describes the screen at my default settings (Gray & Carlisle QV). The Investment
+# Case page prints it word for word and checks each number in it against the live screen.
+CONCLUSION = (
+    "Overall, this project showed me that finding cheap stocks is not enough to make a good investment decision. "
+    "The Quantitative Value approach combines valuation, financial quality, and smart money signals to identify "
+    "stronger investment opportunities. The BUY list covers eight different sectors, providing better "
+    "diversification. However, 20 of the 32 SELL companies are in healthcare, suggesting that the screen may be "
+    "picking up common characteristics of biotechnology companies rather than actual accounting manipulation. "
+    "The screen also cannot assess management quality, future drug trial results, or events after the latest "
+    "annual report. Therefore, I believe quantitative screening is a useful starting point, but further research "
+    "and individual judgment are necessary before making investment decisions."
+)
 
 
 # ============================================================================
@@ -1307,10 +1336,10 @@ st.set_page_config(page_title="The Value Ledger · Long Analysis App", page_icon
 # serif display face and monospace figures) is set here with CSS, in light and dark versions.
 THEMES = {
     "light": dict(page="#F6F1E7", card="#FFFDF8", border="#E4DCCB", ink="#1E2A24", muted="#6E6A5D",
-                  forest="#1F4D3A", brick="#A63D2F", gold="#B8892D", tint="rgba(31,77,58,.08)",
+                  forest="#1F4D3A", on_forest="#FFFDF8", brick="#A63D2F", gold="#B8892D", tint="rgba(31,77,58,.08)",
                   rule="#D8CFBC", shadow="rgba(60,50,30,.07)", side="#1F2B25", side_ink="#EFE8D8"),
     "dark": dict(page="#121815", card="#1A221E", border="#2C3631", ink="#EEE8DA", muted="#A9A493",
-                 forest="#6FB592", brick="#E07A66", gold="#D9B061", tint="rgba(111,181,146,.12)",
+                 forest="#6FB592", on_forest="#0D1210", brick="#E07A66", gold="#D9B061", tint="rgba(111,181,146,.12)",
                  rule="#34403A", shadow="rgba(0,0,0,.35)", side="#0D1210", side_ink="#EFE8D8"),
 }
 STYLE = Template("""
@@ -1353,6 +1382,9 @@ STYLE = Template("""
     text-transform: uppercase; color: $brick; display: block; margin-bottom: .2rem; }
 .vl-note { border-left: 3px solid $gold; background: $card; padding: 10px 14px; border-radius: 0 6px 6px 0;
     color: $ink; font-size: .95rem; margin: .4rem 0 1rem; }
+.vl-essay { border-left: 4px solid $forest; background: $card; border-radius: 0 8px 8px 0; padding: 16px 22px;
+    margin: .6rem 0 1.4rem; max-width: 920px; box-shadow: 0 1px 2px $shadow; }
+.vl-essay p { color: $ink; font-size: 1.08rem; line-height: 1.7; margin: 0; }
 .vl-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: .4rem 0 1rem; }
 .vl-step { background: $card; border: 1px solid $border; border-top: 4px solid $forest; border-radius: 6px;
     padding: 12px 14px; }
@@ -1369,7 +1401,20 @@ STYLE = Template("""
 [data-testid="stMetricLabel"] p { font-size: .72rem !important; font-weight: 700; letter-spacing: .12em;
     text-transform: uppercase; color: $muted !important; }
 [data-testid="stMetricValue"] { font-weight: 600; color: $ink !important; }
+/* Card labels and notes wrap onto a second line instead of being cut short with "…" */
+[data-testid="stMetricLabel"], [data-testid="stMetricLabel"] div, [data-testid="stMetricLabel"] p,
+[data-testid="stMetricDelta"], [data-testid="stMetricDelta"] div, [data-testid="stMetricDelta"] p {
+    white-space: normal !important; overflow: visible !important; text-overflow: clip !important;
+    word-break: normal !important; overflow-wrap: normal !important; }
+[data-testid="stMetricDelta"] { height: auto !important; max-width: 100%; border-radius: 6px !important; }
+[data-testid="stMetricValue"], [data-testid="stMetricValue"] div, [data-testid="stMetricValue"] p {
+    white-space: normal !important; overflow: visible !important; text-overflow: clip !important;
+    word-break: normal !important; overflow-wrap: normal !important; line-height: 1.15 !important; }
+[data-testid="stMetricDelta"] svg { display: none !important; }   /* my notes carry their own + and − signs */
+.katex-display { overflow-x: auto; overflow-y: hidden; padding: 2px 0 6px; }   /* wide formulas scroll on phones */
 @media (max-width: 1100px) { [data-testid="stMetric"] { padding: 12px 10px 10px !important; }
+    [data-testid="stMetricLabel"] p { font-size: .66rem !important; letter-spacing: .04em !important; }
+    [data-testid="stMetricDelta"] p { font-size: .74rem !important; }
     [data-testid="stMetricValue"] { font-size: 1.5rem !important; } }
 [data-testid="stPlotlyChart"] { background: $card; border-radius: 6px; padding: 6px 0;
     box-shadow: 0 0 0 1px $border, 0 1px 2px $shadow; }
@@ -1377,7 +1422,8 @@ STYLE = Template("""
 [data-testid="stDataFrame"] { border: 1px solid $border; border-radius: 6px; }
 
 /* Controls in forest green instead of Streamlit red */
-[data-testid="stBaseButton-primary"] { background: $forest !important; border-color: $forest !important; color: #FFFDF8 !important; }
+[data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primary"] p { background: $forest !important;
+    border-color: $forest !important; color: $on_forest !important; }
 [data-testid="stMultiSelectTagsContainer"] [data-tag] { background: $tint !important; color: $forest !important;
     border: 1px solid $rule; }
 [data-testid="stSlider"] [role="group"] > div > div:first-child { filter: hue-rotate(115deg) saturate(.55) brightness(.8); }
@@ -1420,7 +1466,7 @@ st.markdown(STYLE.substitute(THEMES[THEME]), unsafe_allow_html=True)
 
 
 @st.cache_data(show_spinner="Opening the ledger…")
-def load_data(file_version, pitch_ticker):
+def load_data(file_version, pitch_ticker, code_version=None):
     """Read universe.csv, drop my pitch company, and run every calculation for today."""
     raw = pd.read_csv(DATA_FILE)
     if pitch_ticker:
@@ -1436,8 +1482,11 @@ def load_panel(_raw, data_version):
     return {year: compute_measures(as_of(_raw, year)) for year in BACKTEST_YEARS + [LIVE_YEAR]}
 
 
-RAW, MEASURES = load_data(DATA_FILE.stat().st_mtime, PITCH_TICKER)
-DATA_VERSION = (DATA_FILE.stat().st_mtime, PITCH_TICKER)
+# The cache key includes a fingerprint of this file, so after I upload a new app.py the cloud app
+# recalculates everything instead of reusing results computed by the old code.
+CODE_VERSION = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:12]
+RAW, MEASURES = load_data(DATA_FILE.stat().st_mtime, PITCH_TICKER, CODE_VERSION)
+DATA_VERSION = (DATA_FILE.stat().st_mtime, PITCH_TICKER, CODE_VERSION)
 PANEL = load_panel(RAW, DATA_VERSION)
 USABLE = MEASURES[MEASURES["exclusion_reason"].isna()]
 ALL_SECTORS = sorted(USABLE["sector"].dropna().unique())
@@ -1520,14 +1569,19 @@ sb.slider("Normalize EBIT over (years, Ch 8)", 1, 4, key="norm_years",
           disabled="Normalized_Yield" not in st.session_state["yields"],
           help="Through-time average of EBIT. Used when 'Normalized EBIT / TEV' is in the composite.")
 sb.slider("Keep the cheapest (%)", 5, 100, step=5, key="cheap_pct")
-sb.slider("Piotroski F-score at least (Ch 6)", 0, 9, key="fscore_min")
+sb.slider("Piotroski F-score at least (Ch 6)", 0, 9, key="fscore_min",
+          help="A BUY needs a complete F-score (all nine signals known), even at 0: without one, a company "
+               "can't be confirmed as durable.")
 sb.slider("Quality score at least (0–100)", 0, 90, step=5, key="quality_floor",
-          help="Average percentile of GPA (Ch 2), CFOA and Max-Margin (Ch 5) and the F-score (Ch 6).")
+          help="Average percentile of GPA (Ch 2), CFOA and Max-Margin (Ch 5) and the F-score (Ch 6). "
+               "A company needs at least 3 of the 4 for a score, and a BUY needs a score.")
 sb.slider("Buyback signal: shares down at least (%)", 0.0, 10.0, step=0.5, key="buyback_cut")
-sb.slider("Smart-money signals needed (of 3)", 0, 3, key="min_signals",
-          help="Buybacks, open-market insider buying, a 13D activist filing (Chapter 9).")
-sb.radio("Rank BUY candidates by", BUY_RANKINGS, key="buy_rank",
-         disabled=False)
+SIGNALS_WITH_DATA = [name for column, name in (("Share_Change", "buybacks"), ("Insider_Net_Buyer", "insider buying"),
+                                                ("Activist_13D", "13D activist filings")) if USABLE[column].notna().any()]
+sb.slider(f"Smart-money signals needed (of {len(SIGNALS_WITH_DATA)})", 0, len(SIGNALS_WITH_DATA), key="min_signals",
+          help="Counts confirmed Chapter 9 signals: " + ", ".join(SIGNALS_WITH_DATA) + "."
+               + ("" if len(SIGNALS_WITH_DATA) == 3 else " Activist filings aren't collected (see Smart money)."))
+sb.radio("Rank BUY candidates by", BUY_RANKINGS, key="buy_rank")
 sb.slider("Number of BUY names", 5, 40, step=5, key="buy_n")
 with sb.expander("Advanced"):
     st.radio("Beneish TATA definition", TATA_OPTIONS, key="tata_version")
@@ -1595,8 +1649,8 @@ def rule_text(s):
     else:
         order = "cheapest first" if s["buy_rank"] == BUY_RANKINGS[2] else "best quality first"
         basis = f"on {names}" if len(s["yields"]) == 1 else f"on a composite of {names}"
-        needs = [f"an F-score of at least {s['fscore_min']}" if s["fscore_min"] else "",
-                 f"a quality score of at least {s['quality_floor']}" if s["quality_floor"] else "",
+        needs = [f"a complete F-score of at least {s['fscore_min']}" if s["fscore_min"] else "a complete F-score",
+                 f"a quality score of at least {s['quality_floor']}" if s["quality_floor"] else "a quality score",
                  f"at least {s['min_signals']} smart-money signal(s)" if s["min_signals"] else ""]
         needs = [n for n in needs if n]
         require = f"; require {' and '.join(needs)}" if needs else ""
@@ -1632,7 +1686,8 @@ def page_ledger():
   <div class="vl-title">The Value <em>Ledger</em></div>
   <p class="vl-lede">{len(USABLE):,} US small- and mid-cap companies, none of them in my short app, read the
   way Gray &amp; Carlisle read a balance sheet: avoid the accounting red flags, buy what is cheap and durable,
-  check what smart money is doing, and test every rule as if it had been run each July since 2023.</p>
+  check what smart money is doing, and test every rule as if it had been run each July since 2023.
+  My conclusion is under <b>Write-up → Investment Case</b>.</p>
   {chips(["Chapters 2–11", "Point-in-time backtest", f"Yahoo Finance · pulled {BENCH['pulled_on']}",
           "Equal weights, no costs", "Not investment advice"])}
 </div><div class="vl-stamp">RULE <b>{RULE_ID}</b><br>COMPANIES <b>{len(USABLE):,}</b><br>
@@ -1673,7 +1728,8 @@ SCREENED <b>{len(u):,}</b><br>DATA <b>{BENCH['pulled_on']}</b></div></div>""", u
     st.markdown(steps_html([
         ("Avoid", f["buy"][0][1], "Not a SELL candidate: no stack of accounting red flags (Ch 3–4, 9)."),
         ("Cheap", f["buy"][1][1], f"Cheapest {settings['cheap_pct']}% on the yield composite (Ch 7–8)."),
-        ("Durable", f["buy"][2][1], "F-score floor and quality score: GPA, CFOA, Max-Margin, F (Ch 2, 5, 6)."),
+        ("Durable", f["buy"][2][1], "A complete F-score and a quality score (GPA, CFOA, Max-Margin, F; "
+                                    "Ch 2, 5, 6), each above its floor."),
         ("Smart money", f["buy"][3][1], "Buybacks, insider buying, activists (Ch 9), if required."),
         ("BUY list", f["buy"][4][1], "Ranked and capped at the number of names you choose."),
     ]), unsafe_allow_html=True)
@@ -1711,10 +1767,10 @@ def page_sell():
     kpi(k2, "At least one red flag", f"{int(u['red_flags'].ge(1).sum()):,}")
     kpi(k3, "Fully assessable (5 of 5)", f"{int(u['flags_assessable'].eq(5).sum()):,}",
         help="Companies with data for all five flags")
-    c1, c2 = st.columns([2, 3])
+    c1, c2 = st.columns(2)
     with c1:
         counts = [(label, int(u[flag].sum())) for flag, label in SELL_FLAGS.items()]
-        st.plotly_chart(funnel_chart(counts, "How often each red flag is raised", COLORS["sell"]),
+        st.plotly_chart(funnel_chart(counts, "How often each red flag is raised", COLORS["sell"], wrap=22),
                         width="stretch")
     with c2:
         top = sell.head(15)
@@ -1922,7 +1978,8 @@ def page_horse():
     winner = summary["Value − glamour"].idxmax()
     from plotly.subplots import make_subplots
     measures = list(summary.index)
-    fig = make_subplots(rows=2, cols=3, subplot_titles=[RACE_COLUMNS[m] for m in measures],
+    fig = make_subplots(rows=2, cols=3, subplot_titles=["<br>".join(textwrap.wrap(RACE_COLUMNS[m], 20))
+                                                        for m in measures],
                         shared_yaxes=True, vertical_spacing=0.18, horizontal_spacing=0.04)
     shades = [COLORS["sell"]] * 2 + [COLORS["other"]] * 6 + [COLORS["buy"]] * 2
     for i, m in enumerate(measures):
@@ -1991,8 +2048,10 @@ def page_smart():
     kpi(k2, "Insiders net buying", f"{int(s['Insider_Net_Buyer'].eq(1).sum()):,}", "open market, 6 months")
     activist = s["Activist_13D"]
     kpi(k3, "Activist 13D filings", "n/a" if activist.isna().all() else f"{int(activist.ge(1).sum()):,}",
-        "not collected yet" if activist.isna().all() else "last 12 months")
+        "not collected (see note)" if activist.isna().all() else "last 12 months")
     kpi(k4, "Median short interest", fmt_pct(s["Short_Percent"].median()), "of shares outstanding")
+    if activist.isna().all():
+        st.caption("Activist 13D filings are not collected. Their only free source, SEC EDGAR, refuses automated requests that don't carry a personal contact email, and I chose not to share mine. The signal is left out rather than guessed, so the smart-money count uses the signals that have data.")
 
     fig = go.Figure()
     groups = {"Insiders buying": s["Insider_Net_Value"].gt(0), "Insiders selling": s["Insider_Net_Value"].lt(0),
@@ -2002,17 +2061,19 @@ def page_smart():
     for name, mask in groups.items():
         frame = s[mask & s["Share_Change"].notna() & s["Short_Percent"].notna()]
         fig.add_trace(go.Scatter(x=frame["Share_Change"].clip(-0.3, 0.3) * 100, y=frame["Short_Percent"] * 100,
-                                 mode="markers", name=name, text=frame["ticker"],
+                                 mode="markers", name=name, text=frame["ticker"], customdata=frame["Share_Change"] * 100,
                                  marker=dict(color=colors[name], size=10 if name != "No insider trades" else 6,
                                              opacity=0.9 if name != "No insider trades" else 0.35,
                                              symbol="circle" if name != "Insiders selling" else "diamond"),
-                                 hovertemplate="%{text}: shares %{x:+.1f}%, short %{y:.1f}%<extra></extra>"))
+                                 hovertemplate="%{text}: shares %{customdata:+.1f}%, short %{y:.1f}%<extra></extra>"))
     fig.add_vline(x=-settings["buyback_cut"], line_dash="dot", line_color=COLORS["ink2"])
     fig.add_hline(y=settings["short_pct"], line_dash="dot", line_color=COLORS["ink2"])
-    fig.update_xaxes(title="Change in shares outstanding last year (%, clipped at ±30)", ticksuffix="%")
+    fig.update_xaxes(title="Change in shares last year (%)", ticksuffix="%")
     fig.update_yaxes(title="Short interest (% of shares)", ticksuffix="%")
     st.plotly_chart(finish(fig, "The signal map: buybacks to the left, short sellers at the top", 480),
                     width="stretch")
+    st.caption("Share changes beyond ±30% are drawn at the edge of the chart so the rest stays readable; "
+               "hover for each company's exact figures.")
 
     st.markdown("### One company's signal radar")
     options = s.sort_values("current_market_cap", ascending=False)["ticker"].tolist()
@@ -2048,7 +2109,7 @@ def page_smart():
         st.markdown(f"**Short interest:** {fmt_pct(row['Short_Percent'])} of shares, "
                     f"{fmt_num(row['Days_To_Cover'], 1)} days to cover")
         st.markdown(f"**Activist 13D filings (12 months):** "
-                    f"{'not collected' if pd.isna(row['Activist_13D']) else int(row['Activist_13D'])}")
+                    f"{'not collected (see the note above)' if pd.isna(row['Activist_13D']) else int(row['Activist_13D'])}")
         st.caption("Only open-market purchases and sales count (Class 8: non-routine trades). Grants, option "
                    "exercises, gifts and tax withholding are routine and left out. Source: Yahoo Finance → "
                    "Holders → Insider Transactions.")
@@ -2224,7 +2285,7 @@ def page_fund():
     heat = go.Figure(go.Heatmap(z=corr.values, x=corr.columns, y=corr.index, zmin=-1, zmax=1,
                                 colorscale=[[0, COLORS["buy"]], [0.5, "#F4EFE4" if THEME == "light" else "#26302B"],
                                             [1, COLORS["sell"]]], texttemplate="%{z:.2f}", showscale=False))
-    c2.plotly_chart(finish(heat, "Return correlations (lower = more diversifying)", 380, legend=False),
+    c2.plotly_chart(finish(heat, "Return correlations (lower = more diversifying)", 380, legend=False, wrap=24),
                     width="stretch")
     st.markdown("### The pitch, stock by stock")
     lines = [f"# {name}", f"_{pitch}_", ""]
@@ -2346,7 +2407,7 @@ def page_tear():
              ("Cheap", pd.notna(row["value_rank"]) and row["value_pct"] >= 100 - settings["cheap_pct"]),
              ("Durable", pd.notna(row["quality_score"]) and row["quality_score"] >= settings["quality_floor"]
               and (pd.notna(row["F_Score"]) and row["F_Score"] >= settings["fscore_min"])),
-             ("Smart money", (row["smart_signals"] or 0) >= settings["min_signals"]), ("BUY list", row["BUY"])]
+             ("Smart money", pd.notna(row["confirmed_signals"]) and row["confirmed_signals"] >= settings["min_signals"]), ("BUY list", row["BUY"])]
     st.markdown("**BUY ladder:** " + " → ".join(("✅ " if ok else "✖️ ") + name for name, ok in steps))
     k = st.columns(4)
     kpi(k[0], "EBIT / TEV", fmt_pct(row["Enterprise_Yield"]), f"FCF/TEV {fmt_pct(row['FCF_Yield'])}")
@@ -2386,23 +2447,77 @@ def page_tear():
 # 23. PAGE: INVESTMENT CASE (my written conclusions, with live evidence)
 # ============================================================================
 def page_case():
-    page_header("My conclusions", "Investment case",
-                "Written by me after studying the statements; the numbers beside the text are live.")
-    if not CONCLUSIONS["BUY"] and not CONCLUSIONS["SELL"]:
-        st.info("My written case for the top BUY and SELL names goes here (I write it myself; the app shows "
-                "the live evidence for each name below).")
+    page_header("My conclusion", "Investment case",
+                "The conclusion is my own writing about the screen at my default settings. Everything under it is "
+                "calculated live, so it follows the sidebar.")
+    st.markdown(f"<div class='vl-essay'><p>{html.escape(CONCLUSION, quote=False)}</p></div>",
+                unsafe_allow_html=True)
+
+    st.markdown("### Checking my conclusion against the data")
+    if set(buy["ticker"]) != set(BASELINE["buy"]) or set(sell["ticker"]) != set(BASELINE["sell"]):
+        st.info("The sidebar has changed the lists, so the numbers below describe your settings while my "
+                "conclusion describes my defaults. Press **Reset: Gray & Carlisle QV** to compare like with like.")
+    health = sell[sell["sector"].eq("Healthcare")]
+    k1, k2, k3, k4 = st.columns(4)
+    kpi(k1, "BUY sectors", f"{buy['sector'].nunique()}", f"across {len(buy)} BUY names")
+    kpi(k2, "SELL in Healthcare", f"{len(health)} of {len(sell)}",
+        f"Healthcare is {fmt_pct(u['sector'].eq('Healthcare').mean(), 0)} of all screened")
+    kpi(k3, "Beneish flag (Healthcare SELL)", f"{int(health['flag_PMAN'].sum())} of {len(health)}",
+        "the manipulation measure (Ch 3)")
+    kpi(k4, "Smart-money signal (BUY)", f"{int(buy['confirmed_signals'].ge(1).sum())} of {len(buy)}",
+        f"{fmt_pct(u['confirmed_signals'].ge(1).mean(), 0)} of all screened")
+    if len(sell):
+        groups = {"Healthcare": health, "Other sectors": sell[~sell["sector"].eq("Healthcare")]}
+        fig = go.Figure()
+        for (name, frame), color in zip(groups.items(), (COLORS["sell"], COLORS["other"])):
+            if frame.empty:
+                continue
+            fig.add_trace(go.Bar(
+                y=list(SELL_FLAGS.values()), x=[100 * frame[f].mean() for f in SELL_FLAGS], orientation="h",
+                name=f"{name} ({len(frame)})", marker_color=color, marker_cornerradius=4,
+                text=[f"{int(frame[f].sum())} of {len(frame)}" for f in SELL_FLAGS], textposition="outside",
+                cliponaxis=False, hovertemplate="%{y}: %{x:.0f}% of " + name + " SELL names<extra></extra>"))
+        fig.update_layout(barmode="group", bargap=0.25, bargroupgap=0.08)
+        fig.update_yaxes(autorange="reversed")
+        fig.update_xaxes(range=[0, 118], tickvals=[0, 25, 50, 75, 100],
+                         ticktext=["0%", "25%", "50%", "75%", "100%"], title="Share of the group with the flag")
+        fig = finish(fig, "Which red flags put the Healthcare names on the SELL list?", 400)
+        fig.update_layout(margin_l=16 + 7 * max(len(label) for label in SELL_FLAGS.values()))
+        st.plotly_chart(fig, width="stretch")
+    if len(health):
+        counts = {label: int(health[flag].sum()) for flag, label in SELL_FLAGS.items()}
+        ranked = sorted(counts, key=counts.get, reverse=True)
+        md(f"Of the {len(health)} Healthcare SELL names, {int(health['industry'].eq('Biotechnology').sum())} are "
+           f"biotechnology companies and {int(health['net_income'].lt(0).sum())} reported a net loss in their latest "
+           f"year. Their most common flags are {ranked[0]} ({counts[ranked[0]]} of {len(health)}) and {ranked[1]} "
+           f"({counts[ranked[1]]}); the least common is {ranked[-1]} ({counts[ranked[-1]]}).", caption=True)
+
     for side, frame in (("BUY", buy), ("SELL", sell)):
-        st.markdown(f"### Top {side} names today")
-        for _, row in frame.head(3).iterrows():
-            with st.expander(f"{side} · {row['company_name']} ({row['ticker']})", expanded=False):
+        st.markdown(f"### Today's top {side} names")
+        if side == "BUY":
+            st.caption("The evidence for the current top three on each side. Open the Tear Sheet (Screens → Tear "
+                       "Sheet) for every chapter's measures on any company.")
+        if frame.empty:
+            st.info(f"No {side} names with the current settings.")
+            continue
+        for rank, (_, row) in enumerate(frame.head(3).iterrows(), start=1):
+            with st.expander(f"{rank} · {row['company_name']} ({row['ticker']}) · {row['sector']}",
+                             expanded=rank == 1):
+                if side == "BUY":
+                    signals = [label for column, label in SIGNALS.items() if row[column] == 1]
+                    st.caption("Smart-money signals: " + (", ".join(signals) if signals else "none confirmed"))
+                else:
+                    raised = [label for flag, label in SELL_FLAGS.items() if row[flag]]
+                    st.caption(f"Red flags ({len(raised)} of 5): " + ", ".join(raised))
                 cells = [cell for _ in range(2) for cell in st.columns(3)]
                 facts = ([("EBIT/TEV", fmt_pct(row["Enterprise_Yield"])), ("FCF/TEV", fmt_pct(row["FCF_Yield"])),
                           ("Quality", fmt_num(row["quality_score"], 0)), ("F-score", fmt_num(row["F_Score"], 0)),
                           ("Share change", fmt_pct(row["Share_Change"], sign=True)),
                           ("Short %", fmt_pct(row["Short_Percent"]))] if side == "BUY" else
-                         [("Red flags", f"{int(row['red_flags'])} of 5"), ("STA", fmt_pct(row["STA"])),
-                          ("SNOA", fmt_pct(row["SNOA"], 0)), ("PROBM", fmt_num(row["PROBM_used"])),
-                          ("Altman Z", fmt_num(row["Altman_Z"])), ("Short %", fmt_pct(row["Short_Percent"]))])
+                         [("STA", fmt_pct(row["STA"])), ("SNOA", fmt_pct(row["SNOA"], 0)),
+                          ("PROBM", fmt_num(row["PROBM_used"])), ("Altman Z", fmt_num(row["Altman_Z"])),
+                          ("Short %", fmt_pct(row["Short_Percent"])),
+                          ("Market cap", fmt_money(row["current_market_cap"]))])
                 for cell, (label, value) in zip(cells, facts):
                     cell.metric(label, value)
     footer()
@@ -2490,8 +2605,13 @@ def page_method():
         f"share classes. {len(MEASURES):,} companies in the file, {len(USABLE):,} usable.\n"
         "- **Benchmarks:** S&P 500 total-return index (as in Class 9), the iShares S&P Small-Cap ETF as a "
         "small-cap total-return proxy, and 13-week T-bills for excess returns.\n"
-        "- **Missing data:** never treated as zero. A company can't pass or fail a test it has no data for; "
-        "the backtest skips a step in a year when fewer than a quarter of companies have its data, and says so.")
+        "- **Activist filings (Chapter 9):** not collected. SEC EDGAR, the only free source of Schedule 13D "
+        "filings, refuses automated requests without a personal contact email, and I chose not to share mine. "
+        "The smart-money step uses the signals that have data (buybacks and insider buying).\n"
+        "- **Missing data:** never treated as zero. A missing input can't raise a SELL flag, and a company "
+        "can't pass a BUY step without the data that step needs: a value rank, a quality score (at least 3 of its "
+        "4 parts) and a complete F-score. "
+        "The backtest skips a step in a year when fewer than a quarter of companies have its data, and says so.")
     if len(excluded):
         st.dataframe(excluded.rename_axis("Excluded because").reset_index(name="Companies"), hide_index=True)
     coverage_table = pd.DataFrame({"Measure": list(YIELDS.values()) + ["STA", "SNOA", "Beneish PROBM", "Altman Z",
@@ -2509,7 +2629,7 @@ def page_method():
 
 
 # ============================================================================
-# 20. NAVIGATION: chapters of the ledger along the top
+# 25. NAVIGATION: chapters of the ledger along the top
 # ============================================================================
 PAGE_FUNCTIONS = {
     "The Ledger": (page_ledger, ":material/menu_book:"),
